@@ -112,7 +112,10 @@ def parse_args(mode, argv=None):
         args.generation_temperature = args.temperature if mode == "grpo" else 1.
     args.world = int(os.environ.get("WORLD_SIZE", 1))
     args.rank = int(os.environ.get("RANK", 0))
-    args.policy = mode.startswith("v3") or mode in ("counterfactual", "beta", "kappa", "grpo_encoder")
+    args.policy = mode in (
+        "v3", "v3_3", "v3_4", "v3_5", "v3_encoder", "grpo_encoder",
+        "counterfactual", "beta", "kappa",
+    )
     if args.num_workers < 0 or args.warmup_steps < 0 or min(args.beta, args.epsilon, args.policy_beta) < 0:
         p.error("workers/warmup/beta/epsilon must be non-negative")
     if not 0 < args.prior_mean < 1 or not 0 < args.qformer_init_weight < 1:
