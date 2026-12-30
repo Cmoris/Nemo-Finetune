@@ -1,0 +1,8 @@
+nemo_toolkit[asr]>=2.5,<4
+torch>=2.5
+huggingface_hub
+numpy
+soundfile
+scipy
+librosa
+tqdm

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.canary_cache/
+torchinductor_*/
+outputs/
+datasets/
+dataset/
+*.nemo
+*.pt
+*.ckpt
+.pytest_cache/
