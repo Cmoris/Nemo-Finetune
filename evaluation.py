@@ -5,7 +5,7 @@ import torch
 
 from canary import load_model, encode, generate, score
 from rewards import normalize_text, edit_distance
-from training import batches, loader, parse_args
+from training import batches, loader, parse_args, preview
 
 
 def units(text, metric):
@@ -19,14 +19,11 @@ def counts(ref, hyp, metric):
 
 
 @torch.no_grad()
-def run(teacher=False):
-    import sys
-
-    argv = sys.argv[1:]
-    if "--test_data" in argv and "--train_data" not in argv:
-        argv = ["--train_data" if key == "--test_data" else key for key in argv]
+def run(teacher=False, argv=None):
     args = parse_args("teacher_loss" if teacher else "evaluation", argv)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if preview(args, argv):
+        return
+    device = torch.device(args.device)
     model = load_model(args.teacher_model if teacher else args.student_model, device, frozen=True)
     rows = []
     for batch in batches(loader(args.train_data, args), device):
@@ -42,15 +39,21 @@ def run(teacher=False):
     key = "teacher_loss_threshold" if teacher else "loss"
     result = {"samples": len(rows), "tokens": total, key: sum(r["nll"] for r in rows) / total}
     if not teacher:
-        for metric in ("wer", "cer"):
+        for metric in (("wer", "cer") if args.metric == "both" else (args.metric,)):
             errors, lengths = zip(*(counts(r["reference"], r["prediction"], metric) for r in rows))
             result[metric] = sum(errors) / max(sum(lengths), 1)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    with (args.output_dir / "predictions.jsonl").open("w", encoding="utf8") as f:
+    if not teacher and args.result_path:
+        predictions = args.result_path
+        metrics = predictions.with_suffix(".metrics.json")
+    else:
+        predictions = args.output_dir / "predictions.jsonl"
+        metrics = args.output_dir / "metrics.json"
+    predictions.parent.mkdir(parents=True, exist_ok=True)
+    with predictions.open("w", encoding="utf8") as f:
         for row in rows:
             print(json.dumps(row, ensure_ascii=False), file=f)
     summary = json.dumps(result, ensure_ascii=False, indent=2)
-    (args.output_dir / "metrics.json").write_text(summary, encoding="utf8")
+    metrics.write_text(summary, encoding="utf8")
     print(summary)
 
 

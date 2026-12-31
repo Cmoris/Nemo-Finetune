@@ -4,6 +4,8 @@ import copy
 import math
 import os
 import random
+import shlex
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -29,11 +31,17 @@ def boolean(value):
 def parse_args(mode, argv=None):
     p = argparse.ArgumentParser(description=f"NeMo Canary ASR · {mode}")
     add = p.add_argument
-    add("--train_data", "--train_data_list_path", "--train_manifest", nargs="+", required=True)
-    add("--test_data", "--eval_data_list_path", "--eval_data", nargs="+")
+    add("--dry-run", action="store_true", help="检查参数并打印命令，跳过数据和模型加载")
+    evaluating = mode in ("evaluation", "teacher_loss")
+    if evaluating:
+        add("--test_data", "--train_data", "--train_data_list_path", "--train_manifest",
+            "--eval_data_list_path", "--eval_data", dest="train_data", nargs="+", required=True)
+    else:
+        add("--train_data", "--train_data_list_path", "--train_manifest", nargs="+", required=True)
+        add("--test_data", "--eval_data_list_path", "--eval_data", nargs="+")
     add("--reward_data", nargs="+")
     add("--reward_batches", type=int, default=1)
-    add("--student_model", "--base_model", "--model", default=STUDENT)
+    add("--student_model", "--base_model", "--model", "--model_path", default=STUDENT)
     add("--teacher_model", default=TEACHER)
     add("--output_dir", type=Path, default=Path("outputs") / mode)
     add("--language", default="en", choices=("en", "de", "es", "fr"))
@@ -43,8 +51,13 @@ def parse_args(mode, argv=None):
     add("--max_audio_len", type=float, default=30)
     add("--learning_rate", "--lr", type=float, default=1e-6 if mode == "grpo" else 1e-5)
     add("--num_train_epochs", "--epochs", type=int, default=3)
-    add("--per_device_train_batch_size", "--batch_size", type=int, default=2)
+    add("--per_device_train_batch_size", type=int, default=2)
     add("--per_device_eval_batch_size", type=int, default=2)
+    batch_field = "per_device_eval_batch_size" if evaluating else "per_device_train_batch_size"
+    add("--batch_size", dest=batch_field, type=int, default=argparse.SUPPRESS)
+    if mode == "evaluation":
+        add("--metric", choices=("wer", "cer", "both"), default="both")
+        add("--result_path", type=Path, help="逐条预测的 JSONL 文件路径")
     add("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
     add("--pin_memory", type=boolean, default=False)
     add("--num_workers", type=int, default=0)
@@ -102,6 +115,8 @@ def parse_args(mode, argv=None):
     add("--initial_weight", type=float, default=1.)
     add("--gamma", "--weight_learning_rate", type=float, default=3.)
     args = p.parse_args(argv)
+    if not evaluating and args.test_data == [""]:
+        args.test_data = None
     args.mode = mode
     if args.freeze_encoder and mode in ("encoder", "v3_encoder"):
         p.error("encoder KD requires a trainable encoder")
@@ -147,6 +162,15 @@ def parse_args(mode, argv=None):
     if args.fp16 and args.bf16 or (args.fp16 or args.bf16) and args.device != "cuda":
         p.error("混合精度需要 CUDA，fp16 和 bf16 只能选一个")
     return args
+
+
+def preview(args, argv=None):
+    if not args.dry_run:
+        return False
+    if args.rank == 0:
+        command = sys.argv if argv is None else [sys.argv[0], *argv]
+        print(shlex.join([sys.executable, *command]))
+    return True
 
 
 def loader(paths, args, training=False):
@@ -376,6 +400,8 @@ class Trainer:
 
 def main(mode="sft", argv=None):
     a = parse_args(mode, argv)
+    if preview(a, argv):
+        return
     device = torch.device("cuda", int(os.getenv("LOCAL_RANK", 0))) if a.device == "cuda" else torch.device("cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)

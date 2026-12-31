@@ -23,7 +23,7 @@
 
 ## 常用命令
 
-参考项目的训练预设集中在 [scripts/](scripts/README.md)。先用 `bash scripts/finetune.sh --dry-run` 查看实际命令。所有脚本都可以在末尾追加参数覆盖预设。
+训练和评估预设见 [scripts/](scripts/README.md)。先用 `bash scripts/finetune.sh --dry-run` 查看实际命令。评估可使用 [eval.sh](scripts/eval.sh)（LibriSpeech）或 [eval_commonvoice.sh](scripts/eval_commonvoice.sh)（CommonVoice）。脚本末尾追加的参数会覆盖预设。
 
 以下命令可直接在 PowerShell 中执行。把清单路径换成实际文件。先用 `--max_steps 1` 做小批量检查。
 

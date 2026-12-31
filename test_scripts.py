@@ -1,5 +1,7 @@
-"""Check every shell preset against its real Canary entry and argument parser."""
+"""Validate each native Bash preset against its actual Canary command line."""
 import os
+from pathlib import Path
+import re
 import runpy
 import shlex
 import unittest
@@ -9,51 +11,93 @@ import torch
 
 import training
 from canary import STUDENT, TEACHER
-from scripts.launch import ROOT, command
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def preset(script, env=None):
+    # Read the literal command and Bash parameter defaults without launching
+    # a process group or requiring the data and pretrained models.
+    env = env or {}
+    text = script.read_text(encoding="utf8").replace("\\\n", " ")
+    line, = (line for line in text.splitlines() if re.search(r"\w+\.py\s+--", line))
+    words = shlex.split(line)
+    entry = next(i for i, word in enumerate(words) if word.endswith(".py"))
+    if words[-1] != "$@":
+        raise AssertionError(f"{script} must forward command line arguments")
+
+    def expand(word):
+        m = re.fullmatch(r"\$\{(\w+)(:?-)(.*)\}", word)
+        if not m:
+            return word
+        key, operator, default = m.groups()
+        if key not in env or (operator == ":-" and not env[key]):
+            return default
+        return env[key]
+
+    return words[entry], [expand(word) for word in words[entry+1:-1]]
 
 
 class LaunchTests(unittest.TestCase):
-    def test_all_presets(self):
+    def test_training_presets(self):
         covered = set()
         with patch.dict(os.environ, {}, clear=True):
             for script in sorted((ROOT / "scripts").glob("*.sh")):
+                if script.name.startswith("eval"):
+                    continue
                 with self.subTest(script=script.name):
-                    raw = script.read_bytes()
-                    self.assertNotIn(b"\r", raw)
-                    text = raw.decode()
-                    self.assertTrue(text.startswith("#!/usr/bin/env bash\nset -eu\n"))
-                    self.assertTrue(text.endswith('    "$@"\n'))
-                    lines = text.split('launch.py" ')[1].split('    "$@"')[0]
-                    self.assertTrue(all(line.endswith(" \\") for line in lines.splitlines()))
-                    entry, dataset, *preset = shlex.split(lines.replace("\\\n", " "))
+                    entry, flags = preset(script)
                     covered.add(entry)
-                    cmd = command(entry, dataset, preset)
                     with patch.object(training, "main") as start:
                         runpy.run_path(str(ROOT / entry), run_name="__main__")
                     start.assert_called_once()
                     mode = start.call_args.args[0] if start.call_args.args else "sft"
-                    args = training.parse_args(mode, cmd[2:])
+                    args = training.parse_args(mode, flags)
                     self.assertEqual(args.student_model, STUDENT)
-                    self.assertEqual("--teacher_model" in cmd, mode not in ("sft", "grpo"))
+                    self.assertEqual("--teacher_model" in flags, mode not in ("sft", "grpo"))
                     self.assertEqual(args.teacher_model, TEACHER)
                     self.assertEqual(bool(args.reward_data), args.policy)
                     if args.policy:
                         self.assertTrue(set(args.reward_data).isdisjoint(args.train_data + args.test_data))
-                    self.assertEqual(dataset == "CommonVoice", script.stem.endswith("_commonvoice"))
-        entries = {p.name for p in ROOT.glob("train_*.py")} | {"train.py", "finetune.py"}
-        self.assertEqual(covered, entries)
+                    self.assertEqual("CommonVoice" in args.train_data[0], script.stem.endswith("_commonvoice"))
+                    if args.policy or mode == "rad":
+                        self.assertNotIn("torchrun", script.read_text(encoding="utf8"))
+        expected = {p.name for p in ROOT.glob("train_*.py")} | {"train.py", "finetune.py"}
+        self.assertEqual(covered, expected)
 
-    def test_overrides_and_processes(self):
-        env = dict(NPROC_PER_NODE="2", TRAIN_DATA="samples with spaces/train.json", TEST_DATA="")
-        with patch.dict(os.environ, env, clear=True):
-            cmd = command("finetune.py", "CommonVoice", ["--batch_size", "7"])
-            self.assertIn("--nproc_per_node=2", cmd)
-            args = training.parse_args("sft", cmd[cmd.index("finetune.py") + 1:])
-            self.assertEqual(args.train_data, [env["TRAIN_DATA"]])
-            self.assertEqual(args.per_device_train_batch_size, 7)
-            self.assertIsNone(args.test_data)
-            with self.assertRaises(ValueError):
-                command("train_grpo_distill_v3.py", "LibriSpeech", [])
+    def test_overrides(self):
+        env = dict(TRAIN_DATA="samples with spaces/train.json", TEST_DATA="", BATCH_SIZE="3")
+        _, flags = preset(ROOT / "scripts/finetune.sh", env)
+        args = training.parse_args("sft", flags + ["--batch_size", "7"])
+        self.assertEqual(args.train_data, [env["TRAIN_DATA"]])
+        self.assertEqual(args.per_device_train_batch_size, 7)
+        self.assertIsNone(args.test_data)
+
+    def test_evaluation_presets(self):
+        for name, dataset, size in (("eval", "LibriSpeech", 16), ("eval_commonvoice", "CommonVoice", 8)):
+            with self.subTest(script=name):
+                entry, flags = preset(ROOT / "scripts" / (name + ".sh"))
+                self.assertEqual(entry, "evaluation.py")
+                args = training.parse_args("evaluation", flags)
+                self.assertEqual(args.student_model, STUDENT)
+                self.assertEqual(args.train_data, [f"dataset/testset/{dataset}"])
+                self.assertEqual(args.per_device_eval_batch_size, size)
+                self.assertEqual(args.metric, "wer")
+                self.assertEqual(args.result_path.suffix, ".jsonl")
+
+    def test_shell_layout(self):
+        for file in (ROOT / "scripts").glob("*.sh"):
+            with self.subTest(script=file.name):
+                raw = file.read_bytes()
+                self.assertNotIn(b"\r", raw)
+                self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\nset -e\n"))
+                self.assertNotIn(b"launch.py", raw)
+                self.assertIn(b'cd "$(dirname "$0")/.."', raw)
+                self.assertTrue(raw.endswith(b'    "$@"\n'))
+                flags = [line for line in raw.splitlines() if line.startswith(b"    --")]
+                self.assertTrue(flags)
+                self.assertTrue(all(line.endswith(b" \\") for line in flags))
 
 
 class PolicyTests(unittest.TestCase):
